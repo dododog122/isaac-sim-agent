@@ -1,0 +1,94 @@
+# Isaac Sim Agent 開發踩坑記錄(供 query_isaac_docs 查詢用)
+
+## execute_script 的關鍵限制
+
+Isaac Sim 的 execute_script 是跑在「已經在運行」的事件迴圈裡(extension.py 的
+execute_wrapper 本身就是一個 async task)。因此:
+- 絕對不能用 asyncio.get_event_loop().run_until_complete() —— 這會跟 Kit
+  自己的事件迴圈衝突,拋出 "Cannot enter into task X while another task Y
+  is being executed" 這類錯誤。
+- 需要非同步操作(例如檔案轉檔)時,要用 asyncio.ensure_future() 排程,
+  搭配 callback 接續後續動作,不能同步等待結果。
+- 一旦發生事件迴圈衝突的錯誤,通常會留下殭屍 task 持續污染迴圈狀態,
+  必須重啟 Isaac Sim 才能清乾淨,不能靠程式碼修復。
+
+## Python 變數作用域陷阱
+
+函式內只要出現 `import X`,X 在整個函式範圍內都會被當成區域變數,
+即使外層已經有全域的 X 可以用。如果在賦值(也就是 import 那行)之前
+就先用到 X,會出現 UnboundLocalError。因此在已經有全域 omni 模組可用的
+情況下(execute_script 的 local_ns 已經注入了 omni),函式內不要重複
+`import omni.xxx`,否則會蓋掉外層的 omni,導致函式一開始用到 omni 就出錯。
+
+## 回應 status:success 不代表真的成功
+
+execute_script 的 Python exec() 語法沒有出錯就會回傳 status:success,
+但這不保證 Isaac Sim 內部(尤其 PhysX 物理引擎)真的接受了這個操作。
+以下情況都會出現「status:success 但實際沒有效果」:
+- 對不存在的 prim 路徑呼叫 SetRigidBody / CreateJoint 等指令,
+  錯誤只會印在 Isaac Sim 自己的終端機 log(例如
+  "PhysicsUSD: CreateJoint - no bodies defined at body0 and body1"),
+  不會透過 socket 回傳給呼叫端。
+- 關節的 body0/body1 路徑必須是「已經套用了 RigidBodyAPI 的物件」,
+  純幾何形狀(沒有物理屬性)在 PhysX 眼中視為不存在,
+  會出現 "body relationship points to a non existent prim" 的錯誤。
+- 任何跟物理/PhysX 相關的操作,執行完後應該用 query_scene_state
+  或直接查看 Isaac Sim 終端機的 log,而不是只信任回應的 status 欄位。
+
+## TransformPrimSRT 的參數要求
+
+TransformPrimSRT 這個 Kit 指令要求 translation/rotation/scale 三個參數
+必須同時給滿,只給部分會導致底層對缺少的參數傳 None,
+Gf.Vec3d(None) 會直接崩潰(ArgumentError: did not match C++ signature)。
+呼叫這個指令時,務必補齊三者,沒有要改變的欄位就填單位變換
+(位置 0,旋轉 0,縮放 1),不能省略。
+
+## 關節建立時的座標對齊
+
+如果關節連接的兩個物件,世界座標位置跟關節預設錨點差距太遠,
+物理引擎初始化時會強制把兩者「拉」到對齊位置,造成模擬開始瞬間
+物件抖動或被彈飛("found a joint with disjointed body transforms,
+the simulation will most likely snap objects together")。
+建立關節時應該明確計算並指定 localPos0/localPos1(關節相對於
+每個 body 自身座標系的錨點位置),而不是只給路徑、讓引擎自己猜。
+
+## omni_kit_command 的參數限制
+
+isaac-sim-mcp 原生的 omini_kit_command handler 只接受 command 跟
+prim_type 兩個參數,不支援指定 prim_path —— 想要建立在自訂路徑,
+必須改用 execute_script 直接呼叫 omni.kit.commands.execute("CreatePrim",
+prim_type=..., prim_path=...),那個底層指令才真的支援 prim_path。
+
+## 材質設定
+
+OmniPBR 材質常用的 shader input 名稱包含:
+diffuse_color_constant(純色)、reflection_roughness_constant(粗糙度)、
+metallic_constant(金屬度)、diffuse_texture / normalmap_texture / ao_texture
+(對應貼圖)。若要開啟 AO 效果,必須同時提供 ao_texture 並將 enable_ao
+設為 True,否則物件會呈現全黑(AO 沒有貼圖來源時的已知行為)。
+
+## Ogn 前綴陷阱(實測踩過)
+
+手冊裡整理的節點型別字串,有些是照 UI 顯示名稱反推,可能漏掉 Ogn 這個前綴
+(代表 OmniGraph Node,是節點實作類別的命名慣例)。已知案例:
+IsaacRunOneSimulationFrame 這個型別字串建立節點會失敗
+(OmniGraphError: Could not create node using unrecognized type),
+正確字串是 isaacsim.core.nodes.OgnIsaacRunOneSimulationFrame(多了 Ogn)。
+遇到「Add Node 搜尋框找得到這個節點的顯示名稱,但用查到的 Python 型別字串
+建立卻失敗」的情況,先檢查是不是漏了 Ogn 前綴。驗證方法:
+在 Isaac Sim 的 Script Editor 裡先用 GUI 手動拖拉建立一個該節點的實例,
+再用 og.Controller.node(<該節點的完整路徑>).get_type_name() 直接讀出
+這個已存在節點的真實型別字串,這是比對照表格更可靠的驗證方式。
+
+## 物理屬性依物件類型的對應關係
+
+static(牆/桌等固定物):只加 SetStaticCollider,approximation 用
+triangle_mesh,不加 RigidBody。
+rigid(一般剛體):加 RigidBody + Collider,approximation 用 convex_hull。
+hollow(中空物體,例如杯子):加 RigidBody + Collider,approximation 用
+sdf_mesh(convex_hull 會把中空部分當實心處理)。
+door(可開合門片):加 RigidBody + Collider,approximation 用 convex_hull,
+之後需另外建立 Joint 才能實現開合動作。
+若要把一個先前已設為 rigid 的物件改回 static,必須明確呼叫
+prim.RemoveAPI(UsdPhysics.RigidBodyAPI) 移除既有的剛體屬性,
+否則舊設定會殘留疊加,不會被新的 static 設定覆蓋掉。

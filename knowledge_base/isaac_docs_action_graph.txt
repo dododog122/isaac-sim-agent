@@ -1,0 +1,66 @@
+# Isaac Sim OmniGraph / Action Graph — Python 建圖參考
+
+## 核心概念
+
+OmniGraph 是 Isaac Sim 的視覺化腳本系統,Action Graph 是其中一種圖表類型,
+用來串連「事件觸發 → 邏輯處理 → 驅動機器人/感測器」的流程。GUI 操作路徑是
+Window > Visual Scripting > Action Graph,但也完全可以純 Python 建立,不需要
+手動拖拉節點。
+
+## 用 Python 建立 Action Graph 的標準寫法
+
+```python
+import omni.graph.core as og
+
+keys = og.Controller.Keys
+(graph_handle, list_of_nodes, _, _) = og.Controller.edit(
+    {"graph_path": "/action_graph", "evaluator_name": "execution"},
+    {
+        keys.CREATE_NODES: [
+            ("tick", "omni.graph.action.OnTick"),
+            ("print", "omni.graph.ui_nodes.PrintText"),
+        ],
+        keys.SET_VALUES: [
+            ("print.inputs:text", "Hello World"),
+        ],
+        keys.CONNECT: [
+            ("tick.outputs:tick", "print.inputs:execIn"),
+        ],
+    },
+)
+```
+
+三個關鍵字分別是:
+- `CREATE_NODES`: 一個 (節點名稱, 節點類型) 的列表,節點類型格式是
+  "namespace.NodeName",例如 "omni.graph.action.OnTick"
+- `SET_VALUES`: 一個 (節點.輸入名稱, 值) 的列表,設定節點的參數
+- `CONNECT`: 一個 (來源.輸出, 目標.輸入) 的列表,串連節點之間的執行流或資料流
+
+## 之後要新增節點到已存在的圖
+
+```python
+og.Controller.create_node("/action_graph/new_node_name", "omni.graph.nodes.ConstantString")
+og.Controller.attribute("/action_graph/new_node_name.inputs:value").set("This is a new node")
+og.Controller.connect("/action_graph/new_node_name.inputs:value", "/action_graph/print.inputs:text")
+```
+
+## 常用節點類型(對機器人控制最相關的)
+
+- `omni.graph.action.OnTick`: 每個模擬時間步驟觸發一次,是大部分控制圖的起點
+- `omni.graph.nodes.ConstantString` / `ConstantDouble` / `ConstantFloat`: 提供固定數值輸入
+- Isaac Sim 專屬節點(命名慣例通常是 `Isaac...` 或 `omni.isaac.core_nodes...`):
+  - Articulation Controller:控制機器人關節的位置/速度目標
+  - Differential Controller:差速輪機器人(如 JetBot)的速度轉換節點,把線速度/角速度轉成左右輪速
+  - Isaac Read Simulation Time / Isaac Read System Time:讀取模擬時間或系統時間
+
+## 差速輪機器人(JetBot 類型)控制圖的典型組合
+
+Articulation Controller + Differential Controller 兩個節點串在一起,
+可以直接透過選單 Tools > Robotics > Omnigraph Controllers 快速生成整組圖,
+不用手動一個個接——這對 Twin-DSL 裡 action_graphs 陣列的常見範本很有參考價值,
+可以先用這個快捷方式生成一份,再用程式碼讀出它的節點/連線結構,反向產生你的 JSON schema。
+
+## 圖預設的執行時機
+
+依 Isaac Sim 官方文件所述,一張新建立的圖預設是每一影格(frame)都會執行一次,
+這個行為可以視需求調整成只在被明確呼叫時才執行,而不是每影格都跑。
